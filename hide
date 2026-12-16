@@ -1,0 +1,970 @@
+-- UndergroundHide v2
+-- Hide under the ground and come back up without the game pulling you under the map.
+--
+-- Why v2 (from the extset logs):
+--  * Unhide wrote the body ~7 studs up in ONE frame, then gave collisions and the humanoid back
+--    in that same frame. 30-100 ms later the root was back at the old hide depth (same Y as the last
+--    pin), fell to Workspace.Map.Antifling.Border and the game sent it to the respawn point.
+--  * The floor itself is fine (Map.Union is solid, you can stand on it), so "thin surface" was not it.
+--  * Now: ramped ascent -> pinned settle -> collisions back -> humanoid back -> short sink watch that
+--    lifts the body again if it still gets pulled down.
+--  * Heavy diagnostics (hooks, script scan, getgc scan, probe) are gone. A light event log stays,
+--    press "Copy Log" and send it if something still goes wrong.
+
+-- Check for table that is shared between executions.
+if not shared then
+	return warn("No shared, no script.")
+end
+
+-- Initialize Luraph globals if they do not exist.
+loadstring("getfenv().LPH_NO_VIRTUALIZE = function(...) return ... end")()
+
+getfenv().PP_SCRAMBLE_NUM = function(...) return ... end
+getfenv().PP_SCRAMBLE_STR = function(...) return ... end
+getfenv().PP_SCRAMBLE_RE_NUM = function(...) return ... end
+
+local UndergroundHide = {
+	enabled = false,
+	connections = {},
+	persistent = {},
+}
+
+-- Hide constants.
+local HIDE_MARGIN = 0.9
+local SAMPLE_RADIUS = 3
+local DIAGONAL_RADIUS = 2.1
+local RAY_HEIGHT = 3.5
+local RAY_LENGTH = 40
+local MAX_DELTA = 4.5
+local MIN_NORMAL_Y = 0.35
+local SMOOTH_ALPHA = 0.5
+local MAX_MISSED_FRAMES = 30
+local VOID_DISTANCE = 12
+local VOID_MARGIN = 30
+local SAMPLE_OFFSETS = {
+	Vector2.new(0, 0),
+	Vector2.new(SAMPLE_RADIUS, 0),
+	Vector2.new(-SAMPLE_RADIUS, 0),
+	Vector2.new(0, SAMPLE_RADIUS),
+	Vector2.new(0, -SAMPLE_RADIUS),
+	Vector2.new(DIAGONAL_RADIUS, DIAGONAL_RADIUS),
+	Vector2.new(-DIAGONAL_RADIUS, DIAGONAL_RADIUS),
+	Vector2.new(DIAGONAL_RADIUS, -DIAGONAL_RADIUS),
+	Vector2.new(-DIAGONAL_RADIUS, -DIAGONAL_RADIUS),
+}
+
+-- Unhide constants. Tune these first if the landing still fails.
+local LAND_CLEARANCE = 0.25 -- Extra studs above the surface so no body part overlaps it.
+local ASCEND_SPEED = 26 -- Studs per second on the way up. Below jump speed, so it reads as movement.
+local SETTLE_BASE = 0.25 -- Min seconds pinned at the landing spot with collisions off (ping is added).
+local SETTLE_MAX = 0.9 -- Cap for the settle time after the ping bonus.
+local GROUND_WAIT_MAX = 1.0 -- Give up waiting for ground under the landing spot after this long.
+local LAND_PIN = 0.25 -- Seconds pinned with collisions back on, humanoid still in PlatformStand.
+local WATCH_TIME = 1.2 -- Seconds after the hand back where a sink still gets recovered.
+local SINK_TOLERANCE = 1.6 -- Studs below the landing spot that count as pulled under.
+local ROLLBACK_STUDS = 2.5 -- Root drift from our last write that counts as "something moved it".
+local MAX_ROLLBACKS = 6 -- Rollbacks tolerated during the pinned phases before giving up.
+local MAX_RECOVERIES = 3 -- Times the watch phase may lift the body again.
+local MAX_RECOVER_DEPTH = 30 -- Deeper than this the game already moved us, do not chase it.
+local WATCH_SAMPLE = 0.1 -- Seconds between watch log lines.
+
+-- Thresholds from KillerFlingForensics (client reporter in the dump).
+local FORENSICS_FAR_ROOT = 15000 -- far-root trigger
+local FORENSICS_CAM_MAX = 100 -- far-camera trigger, only when camera is not Scriptable
+local FORENSICS_WRITE_MAX = 25 -- reporter logs root jumps above 30 studs, keep margin
+
+local LOG_LIMIT = 150
+
+-- Services.
+local playersService = game:GetService("Players")
+local runService = game:GetService("RunService")
+local workspaceService = game:GetService("Workspace")
+local statsService = game:GetService("Stats")
+
+-- State.
+local localPlayer = playersService.LocalPlayer
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = true
+
+local screenGui = nil
+local toggleButton = nil
+local copyButton = nil
+local controls = nil
+local anchorPart = nil
+local collideCache = {}
+local lockPosition = Vector3.zero
+local lockLook = Vector3.new(0, 0, -1)
+local originCFrame = CFrame.identity
+local centerY = 0
+local groundNormal = Vector3.yAxis
+local groundBase = Vector3.zero
+local topRoom = 0.5
+local cameraHeight = 4.5
+local missedFrames = 0
+local smoothCFrame = CFrame.identity
+local cameraPoint = Vector3.zero
+local lastRootPos = nil
+local lastDisableReason = "none"
+
+-- Landing / release state.
+local standOffset = 3
+local landingCFrame = CFrame.identity
+local landingGrounded = false
+local releaseConnection = nil
+local releaseCharacter = nil
+local releasePhase = nil -- nil | "ascend" | "settle" | "land" | "watch"
+local phaseStart = 0
+local settleUntil = 0
+local landUntil = 0
+local watchUntil = 0
+local lastWrite = nil
+local rollbacks = 0
+local recoveries = 0
+local ascendStartRotation = CFrame.identity
+local ascendTotal = 1
+local lastWatchLog = 0
+local lastWatchPos = nil
+
+-- Light event log.
+local eventLog = {}
+
+local function fmt(v)
+	return string.format("%.2f,%.2f,%.2f", v.X, v.Y, v.Z)
+end
+
+---Append one log line, dropping the oldest once full.
+local function logEvent(kind, detail)
+	if #eventLog >= LOG_LIMIT then
+		table.remove(eventLog, 1)
+	end
+
+	eventLog[#eventLog + 1] = string.format("[%.3f] %s %s", os.clock(), kind, detail or "")
+end
+
+---Return false if the next root state would trip a reporter threshold.
+---@param hrp BasePart
+---@return boolean
+local function forensicsSafe(hrp)
+	local p = hrp.Position
+
+	-- Nonfinite or far from origin.
+	if p.X ~= p.X or p.Y ~= p.Y or p.Z ~= p.Z then
+		return false
+	end
+
+	if math.max(math.abs(p.X), math.abs(p.Y), math.abs(p.Z)) > FORENSICS_FAR_ROOT then
+		return false
+	end
+
+	-- Single-frame jump the reporter would log as a script write.
+	if lastRootPos and (p - lastRootPos).Magnitude > FORENSICS_WRITE_MAX then
+		return false
+	end
+
+	-- Camera drift check, catches a camera that got reset away from our anchor.
+	local camera = workspaceService.CurrentCamera
+	if camera and camera.CameraType ~= Enum.CameraType.Scriptable then
+		if (camera.CFrame.Position - p).Magnitude > FORENSICS_CAM_MAX then
+			return false
+		end
+	end
+
+	lastRootPos = p
+	return true
+end
+
+---Fetch the default player controls without leaking the executor environment.
+---@return table?
+local function getControls()
+	local playerScripts = localPlayer:FindFirstChild("PlayerScripts")
+	local playerModule = playerScripts and playerScripts:FindFirstChild("PlayerModule")
+	if not playerModule then
+		return nil
+	end
+
+	-- Drop identity before requiring a game module, restore after.
+	if setthreadidentity then
+		setthreadidentity(2)
+	end
+
+	local success, result = pcall(function()
+		return require(playerModule):GetControls()
+	end)
+
+	if setthreadidentity then
+		setthreadidentity(8)
+	end
+
+	return success and result or nil
+end
+
+---Collect every instance that spatial queries must ignore.
+---@return table
+local function getIgnoreList()
+	local ignoreList = { workspaceService.CurrentCamera }
+
+	for _, player in ipairs(playersService:GetPlayers()) do
+		if player.Character then
+			table.insert(ignoreList, player.Character)
+		end
+	end
+
+	return ignoreList
+end
+
+---Cast a ray down at an offset from the locked position.
+---@param offset Vector2
+---@return RaycastResult?
+local function castGround(offset)
+	local origin = Vector3.new(lockPosition.X + offset.X, centerY + RAY_HEIGHT, lockPosition.Z + offset.Y)
+	return workspaceService:Raycast(origin, Vector3.new(0, -RAY_LENGTH, 0), rayParams)
+end
+
+---Resolve the slope normal, lowest surface point and center height.
+---@return Vector3?, Vector3?, number?
+local function resolveGround()
+	local center = castGround(SAMPLE_OFFSETS[1])
+	if not center then
+		return nil
+	end
+
+	local hits = { center }
+
+	for index = 2, #SAMPLE_OFFSETS do
+		local hit = castGround(SAMPLE_OFFSETS[index])
+
+		-- Ignore samples that hit unrelated geometry far from the center.
+		if hit and math.abs(hit.Position.Y - center.Position.Y) <= MAX_DELTA then
+			hits[index] = hit
+		end
+	end
+
+	-- Fit the slope from the four axis samples, fall back to the hit normal.
+	local normal = center.Normal
+	if hits[2] and hits[3] and hits[4] and hits[5] then
+		local slopeX = hits[2].Position - hits[3].Position
+		local slopeZ = hits[4].Position - hits[5].Position
+		local fitted = slopeZ:Cross(slopeX).Unit
+
+		if fitted == fitted then
+			normal = fitted
+		end
+	end
+
+	if normal.Y < MIN_NORMAL_Y or normal ~= normal then
+		normal = Vector3.yAxis
+	end
+
+	-- Lowest surface point measured along the normal, so stairs never expose the body.
+	local minOffset = 0
+	for _, hit in pairs(hits) do
+		minOffset = math.min(minOffset, (hit.Position - center.Position):Dot(normal))
+	end
+
+	return normal, center.Position + normal * minOffset, center.Position.Y
+end
+
+---Refresh the ground data, returns false once the ground is lost for too long.
+---@return boolean
+local function updateGround()
+	local normal, base, height = resolveGround()
+	if not normal then
+		missedFrames += 1
+		return missedFrames <= MAX_MISSED_FRAMES
+	end
+
+	missedFrames = 0
+	groundNormal, groundBase, centerY = normal, base, height
+
+	return true
+end
+
+---Build the CFrame that lies the body flat just under the surface.
+---@return CFrame
+local function computeTarget()
+	local lookVector = (lockLook - groundNormal * lockLook:Dot(groundNormal)).Unit
+	local rightVector = lookVector:Cross(groundNormal).Unit
+	local position = groundBase - groundNormal * (topRoom + HIDE_MARGIN)
+
+	return CFrame.fromMatrix(position, rightVector, lookVector)
+end
+
+---Pin the root part to the smoothed target.
+---@param hrp BasePart
+local function placeCharacter(hrp)
+	hrp.CFrame = smoothCFrame
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+end
+
+---Refresh the toggle button.
+local function updateButton()
+	if not toggleButton then
+		return
+	end
+
+	toggleButton.Text = UndergroundHide.enabled and "Hide: ON" or "Hide: OFF"
+	toggleButton.BackgroundColor3 = UndergroundHide.enabled and Color3.fromRGB(50, 160, 80) or Color3.fromRGB(170, 50, 50)
+end
+
+---Turn collisions off for the whole body, remembering the first value seen per part.
+---Parts that show up later (tools, accessories) are cached too, so they get restored.
+---@param character Model
+local function disableCollisions(character)
+	for _, part in ipairs(character:GetDescendants()) do
+		if part:IsA("BasePart") then
+			if collideCache[part] == nil then
+				collideCache[part] = part.CanCollide
+			end
+
+			part.CanCollide = false
+		end
+	end
+end
+
+---Give every cached part its original collision back.
+local function restoreCollisions()
+	local cached, restored = 0, 0
+	for part, canCollide in pairs(collideCache) do
+		cached += 1
+		if part.Parent then
+			part.CanCollide = canCollide
+			restored += 1
+		end
+	end
+
+	if cached > 0 then
+		logEvent("restore", string.format("cached=%d restored=%d", cached, restored))
+	end
+
+	table.clear(collideCache)
+end
+
+---Camera back on the humanoid, drop the local anchor part.
+local function restoreCamera()
+	local camera = workspaceService.CurrentCamera
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if camera and humanoid then
+		camera.CameraSubject = humanoid
+	end
+
+	if anchorPart then
+		anchorPart:Destroy()
+		anchorPart = nil
+	end
+end
+
+---Work out a landing spot that is guaranteed to sit above the surface we hid under.
+---@return CFrame, boolean grounded Whether the landing spot is on a surface (not mid air).
+local function computeLanding()
+	rayParams.FilterDescendantsInstances = getIgnoreList()
+
+	local surfaceY = lockPosition.Y - standOffset
+	local landingY = lockPosition.Y
+	local grounded = false
+
+	-- Look straight down from just above the original spot so ceilings never count.
+	local origin = Vector3.new(lockPosition.X, lockPosition.Y + 1, lockPosition.Z)
+	local length = 1 + standOffset + MAX_DELTA
+	local hit = workspaceService:Raycast(origin, Vector3.new(0, -length, 0), rayParams)
+
+	if hit then
+		surfaceY = hit.Position.Y
+		landingY = math.max(lockPosition.Y, surfaceY + standOffset)
+		grounded = lockPosition.Y <= surfaceY + standOffset + 0.5
+	end
+
+	logEvent(
+		"landing",
+		string.format(
+			"part=%s surfaceY=%.2f lockY=%.2f standOffset=%.2f grounded=%s",
+			hit and hit.Instance:GetFullName() or "none",
+			surfaceY,
+			lockPosition.Y,
+			standOffset,
+			tostring(grounded)
+		)
+	)
+
+	landingY += LAND_CLEARANCE
+
+	return CFrame.new(lockPosition.X, landingY, lockPosition.Z) * originCFrame.Rotation, grounded
+end
+
+---Seconds to stay pinned at the landing spot, grows with ping so the server can catch up.
+---@return number
+local function settleDuration()
+	local ping = 0
+	local ok, value = pcall(function()
+		return statsService.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+
+	if ok and type(value) == "number" then
+		ping = value
+	end
+
+	return math.clamp(SETTLE_BASE + (ping / 1000) * 2, SETTLE_BASE, SETTLE_MAX)
+end
+
+---Write the root and remember what we wrote, so drift from it can be told apart from our own moves.
+---@param hrp BasePart
+---@param cframe CFrame
+---@param velocity Vector3
+local function writeRoot(hrp, cframe, velocity)
+	lastWrite = cframe
+	hrp.CFrame = cframe
+	hrp.AssemblyLinearVelocity = velocity
+	hrp.AssemblyAngularVelocity = Vector3.zero
+end
+
+---End any pending release: connection, phase, collisions, humanoid, camera, controls.
+local function finishRelease()
+	local active = releasePhase ~= nil
+	local character = releaseCharacter
+
+	if releaseConnection then
+		releaseConnection:Disconnect()
+		releaseConnection = nil
+	end
+
+	releasePhase = nil
+	releaseCharacter = nil
+	lastWrite = nil
+	lastWatchPos = nil
+
+	restoreCollisions()
+	restoreCamera()
+
+	local humanoid = character and character.Parent and character:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		humanoid.PlatformStand = false
+	end
+
+	if active and controls and not UndergroundHide.enabled then
+		controls:Enable()
+	end
+end
+
+---Move to the next phase of the release and log it.
+---@param phase string
+---@param detail string?
+local function setPhase(phase, detail)
+	releasePhase = phase
+	phaseStart = os.clock()
+	logEvent("phase", phase .. (detail and (" " .. detail) or ""))
+end
+
+---Bring the body back up in steps, hand collisions back first, the humanoid second, then watch for a sink.
+---@param stepDt number
+local function onReleaseStep(_, stepDt)
+	local character = releaseCharacter
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not (hrp and humanoid) or localPlayer.Character ~= character or humanoid.Health <= 0 then
+		logEvent("release_abort", "character gone or dead")
+		return finishRelease()
+	end
+
+	local now = os.clock()
+	local dt = math.clamp(stepDt or (1 / 60), 1 / 240, 1 / 20)
+	local landingPosition = landingCFrame.Position
+	local phase = releasePhase
+
+	-- Something moved the root away from where we left it (server pull, another script).
+	if phase ~= "watch" and lastWrite then
+		local drift = (hrp.Position - lastWrite.Position).Magnitude
+		local allowed = ROLLBACK_STUDS + (phase == "ascend" and ASCEND_SPEED * dt or 0)
+
+		if drift > allowed then
+			rollbacks += 1
+			settleUntil = math.max(settleUntil, now + settleDuration())
+			landUntil = math.max(landUntil, now + LAND_PIN)
+
+			logEvent(
+				"rollback",
+				string.format(
+					"phase=%s drift=%.2f n=%d root=%s wrote=%s",
+					phase,
+					drift,
+					rollbacks,
+					fmt(hrp.Position),
+					fmt(lastWrite.Position)
+				)
+			)
+
+			if rollbacks > MAX_ROLLBACKS then
+				logEvent("release_abort", "too many rollbacks")
+				return finishRelease()
+			end
+		end
+	end
+
+	if phase == "ascend" then
+		disableCollisions(character)
+
+		local from = lastWrite.Position
+		local toTarget = landingPosition - from
+		local distance = toTarget.Magnitude
+		local step = ASCEND_SPEED * dt
+
+		local position, velocity
+		if distance <= step then
+			position, velocity = landingPosition, Vector3.zero
+		else
+			local direction = toTarget / distance
+			position, velocity = from + direction * step, direction * ASCEND_SPEED
+		end
+
+		local remaining = (landingPosition - position).Magnitude
+		local alpha = 1 - math.clamp(remaining / math.max(ascendTotal, 0.01), 0, 1)
+		local rotation = ascendStartRotation:Lerp(landingCFrame.Rotation, alpha)
+
+		writeRoot(hrp, CFrame.new(position) * rotation, velocity)
+
+		if remaining <= 0.01 then
+			settleUntil = now + settleDuration()
+			setPhase("settle", string.format("hold=%.2f", settleUntil - now))
+		end
+	elseif phase == "settle" then
+		disableCollisions(character)
+		writeRoot(hrp, landingCFrame, Vector3.zero)
+
+		if now >= settleUntil then
+			rayParams.FilterDescendantsInstances = getIgnoreList()
+			local ground = workspaceService:Raycast(landingPosition, Vector3.new(0, -(standOffset + 2), 0), rayParams)
+
+			if ground or now - phaseStart >= GROUND_WAIT_MAX then
+				-- Collisions first, the humanoid stays in PlatformStand a little longer.
+				restoreCollisions()
+				restoreCamera()
+				landUntil = now + LAND_PIN
+				setPhase("land", "ground=" .. (ground and ground.Instance:GetFullName() or "none"))
+			end
+		end
+	elseif phase == "land" then
+		writeRoot(hrp, landingCFrame, Vector3.zero)
+
+		if now >= landUntil then
+			humanoid.PlatformStand = false
+
+			if controls then
+				controls:Enable()
+			end
+
+			watchUntil = now + WATCH_TIME
+			lastWatchLog = 0
+			lastWatchPos = hrp.Position
+			lastWrite = nil
+			setPhase("watch")
+		end
+	elseif phase == "watch" then
+		local position = hrp.Position
+
+		-- The game moved us far away (Antifling border, respawn point). Nothing for us to recover.
+		if lastWatchPos and (position - lastWatchPos).Magnitude > FORENSICS_WRITE_MAX then
+			logEvent("game_teleport", string.format("%s -> %s", fmt(lastWatchPos), fmt(position)))
+			return finishRelease()
+		end
+
+		lastWatchPos = position
+
+		if now - lastWatchLog >= WATCH_SAMPLE then
+			lastWatchLog = now
+			logEvent(
+				"watch",
+				string.format(
+					"y=%.2f dy=%.2f state=%s floor=%s",
+					position.Y,
+					position.Y - landingPosition.Y,
+					tostring(humanoid:GetState()),
+					tostring(humanoid.FloorMaterial)
+				)
+			)
+		end
+
+		if landingGrounded and position.Y < landingPosition.Y - SINK_TOLERANCE then
+			recoveries += 1
+
+			logEvent(
+				"sink",
+				string.format(
+					"n=%d root=%s landing=%s dy=%.2f",
+					recoveries,
+					fmt(position),
+					fmt(landingPosition),
+					position.Y - landingPosition.Y
+				)
+			)
+
+			local depth = landingPosition.Y - position.Y
+			local flat = Vector3.new(position.X - landingPosition.X, 0, position.Z - landingPosition.Z).Magnitude
+			if recoveries > MAX_RECOVERIES or depth > MAX_RECOVER_DEPTH or flat > 15 then
+				logEvent("release_abort", "sink, no recovery left")
+				return finishRelease()
+			end
+
+			-- Go back up the same soft way, from wherever the body ended up.
+			disableCollisions(character)
+			humanoid.PlatformStand = true
+
+			if controls then
+				controls:Disable()
+			end
+
+			ascendStartRotation = hrp.CFrame.Rotation
+			ascendTotal = (landingPosition - position).Magnitude
+			lastWrite = hrp.CFrame
+			setPhase("ascend", "recover")
+			return
+		end
+
+		if now >= watchUntil then
+			logEvent("release_done", string.format("rollbacks=%d recoveries=%d", rollbacks, recoveries))
+			return finishRelease()
+		end
+	end
+end
+
+---Disable collisions and pin the character before every physics step.
+local function onStepped()
+	local character = localPlayer.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return
+	end
+
+	disableCollisions(character)
+	placeCharacter(hrp)
+end
+
+---Track the ground and keep the camera target above it.
+local function onHeartbeat()
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	if not (humanoid and hrp) or humanoid.Health <= 0 then
+		lastDisableReason = "dead_or_missing"
+		return UndergroundHide.disable(true)
+	end
+
+	-- Rescue before the character reaches the void.
+	local voidHeight = workspaceService.FallenPartsDestroyHeight + VOID_MARGIN
+	if hrp.Position.Y < centerY - VOID_DISTANCE or hrp.Position.Y < voidHeight then
+		lastDisableReason = "void_rescue"
+		return UndergroundHide.disable()
+	end
+
+	if not forensicsSafe(hrp) then
+		lastDisableReason = "forensics"
+		return UndergroundHide.disable()
+	end
+
+	rayParams.FilterDescendantsInstances = getIgnoreList()
+
+	if not updateGround() then
+		lastDisableReason = "ground_lost"
+		return UndergroundHide.disable()
+	end
+
+	smoothCFrame = smoothCFrame:Lerp(computeTarget(), SMOOTH_ALPHA)
+	placeCharacter(hrp)
+
+	local cameraTarget = Vector3.new(lockPosition.X, centerY + cameraHeight, lockPosition.Z)
+	cameraPoint = cameraPoint:Lerp(cameraTarget, SMOOTH_ALPHA)
+
+	if anchorPart then
+		anchorPart.CFrame = CFrame.new(cameraPoint)
+	end
+end
+
+---Hide the character under the ground.
+function UndergroundHide.enable()
+	if UndergroundHide.enabled then
+		return
+	end
+
+	-- Still coming up: the body is inside the floor right now, hiding again would measure the wrong ground.
+	if releasePhase == "ascend" or releasePhase == "settle" then
+		return
+	end
+
+	-- A landing may still be in its land or watch phase. End it first so the
+	-- collision cache below records the real values and not our temporary ones.
+	finishRelease()
+
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	if not (humanoid and hrp) or humanoid.Health <= 0 then
+		return
+	end
+
+	if not character.PrimaryPart then
+		character.PrimaryPart = hrp
+	end
+
+	-- Measure the body in root space.
+	local boundingCFrame, boundingSize = character:GetBoundingBox()
+	local localCenter = hrp.CFrame:ToObjectSpace(boundingCFrame).Position
+	local feetRoom = boundingSize.Y * 0.5 - localCenter.Y
+	topRoom = math.max(localCenter.Z + boundingSize.Z * 0.5, 0.5)
+	cameraHeight = feetRoom + 1.5
+
+	local look = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
+	lockLook = look.Magnitude > 0.01 and look.Unit or Vector3.new(0, 0, -1)
+	lockPosition = hrp.Position
+	originCFrame = hrp.CFrame
+	centerY = lockPosition.Y - RAY_HEIGHT
+
+	rayParams.FilterDescendantsInstances = getIgnoreList()
+
+	local normal, base, height = resolveGround()
+	if not normal then
+		return warn("No ground below.")
+	end
+
+	groundNormal, groundBase, centerY = normal, base, height
+	missedFrames = 0
+
+	-- How high the root part sits above the surface while standing, used to land back safely.
+	standOffset = math.clamp(lockPosition.Y - height, 1, 8)
+
+	-- Mark as enabled first so any failure below can be cleaned up.
+	UndergroundHide.enabled = true
+	updateButton()
+
+	-- Lock player movement.
+	controls = controls or getControls()
+	if controls then
+		controls:Disable()
+	end
+
+	collideCache = {}
+	disableCollisions(character)
+
+	humanoid.PlatformStand = true
+
+	-- Local-only part that keeps the camera above the ground.
+	cameraPoint = Vector3.new(lockPosition.X, centerY + cameraHeight, lockPosition.Z)
+
+	local camera = workspaceService.CurrentCamera
+	anchorPart = Instance.new("Part")
+	anchorPart.Anchored = true
+	anchorPart.CanCollide = false
+	anchorPart.CanQuery = false
+	anchorPart.CanTouch = false
+	anchorPart.CastShadow = false
+	anchorPart.Transparency = 1
+	anchorPart.Size = Vector3.one
+	anchorPart.CFrame = CFrame.new(cameraPoint)
+	anchorPart.Parent = camera
+	camera.CameraSubject = anchorPart
+
+	-- Snap under the surface instantly.
+	smoothCFrame = computeTarget()
+	placeCharacter(hrp)
+
+	lastRootPos = nil
+	logEvent("enable", string.format("lock=%s pin=%s standOffset=%.2f", fmt(lockPosition), fmt(smoothCFrame.Position), standOffset))
+
+	table.insert(UndergroundHide.connections, runService.Stepped:Connect(onStepped))
+	table.insert(UndergroundHide.connections, runService.Heartbeat:Connect(onHeartbeat))
+end
+
+---Bring the character back on top of the ground.
+---@param silent boolean? Skip repositioning (death or respawn).
+function UndergroundHide.disable(silent)
+	if not UndergroundHide.enabled then
+		return
+	end
+
+	UndergroundHide.enabled = false
+	logEvent("disable", string.format("reason=%s silent=%s", lastDisableReason, tostring(silent)))
+
+	for _, connection in ipairs(UndergroundHide.connections) do
+		connection:Disconnect()
+	end
+
+	table.clear(UndergroundHide.connections)
+
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+
+	if hrp and humanoid and not silent and humanoid.Health > 0 then
+		-- Come back up to a spot that sits clearly above the surface. The body rises at a plausible
+		-- speed with collisions off and the camera still on the local anchor, then lands in stages.
+		landingCFrame, landingGrounded = computeLanding()
+
+		releaseCharacter = character
+		settleUntil = 0
+		landUntil = 0
+		rollbacks = 0
+		recoveries = 0
+		lastWrite = hrp.CFrame
+		ascendStartRotation = hrp.CFrame.Rotation
+		ascendTotal = (landingCFrame.Position - hrp.Position).Magnitude
+
+		setPhase("ascend", string.format("from=%s to=%s dist=%.2f", fmt(hrp.Position), fmt(landingCFrame.Position), ascendTotal))
+
+		if releaseConnection then
+			releaseConnection:Disconnect()
+		end
+
+		releaseConnection = runService.Stepped:Connect(onReleaseStep)
+	else
+		-- Death or respawn: nothing to protect, give everything back at once.
+		finishRelease()
+		restoreCollisions()
+
+		if humanoid then
+			humanoid.PlatformStand = false
+		end
+
+		if controls then
+			controls:Enable()
+		end
+	end
+
+	updateButton()
+end
+
+---This is called when toggling errors.
+---@param error string
+local function onToggleError(error)
+	warn("Failed to hide.")
+	warn(error)
+	lastDisableReason = "toggle_error"
+	UndergroundHide.disable()
+end
+
+---Toggle the hide state.
+local function onToggle()
+	if UndergroundHide.enabled then
+		lastDisableReason = "user_toggle"
+		return UndergroundHide.disable()
+	end
+
+	-- Ignore taps while the body is still rising through the floor.
+	if releasePhase == "ascend" or releasePhase == "settle" then
+		return
+	end
+
+	xpcall(UndergroundHide.enable, onToggleError)
+end
+
+---Copy the event log to the clipboard (if the executor has setclipboard) and return it.
+function UndergroundHide.copyLog()
+	local text = table.concat(eventLog, "\n")
+	if setclipboard then
+		setclipboard(text)
+	end
+
+	warn("[UndergroundHide]", #eventLog, "entries", setclipboard and "copied" or "setclipboard missing, text returned")
+	return text
+end
+
+---Create the ON/OFF button and the log button.
+local function createInterface()
+	screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "PotentUndergroundHide"
+	screenGui.ResetOnSpawn = false
+	screenGui.Parent = gethui and gethui() or localPlayer:WaitForChild("PlayerGui")
+
+	toggleButton = Instance.new("TextButton")
+	toggleButton.Size = UDim2.fromOffset(130, 40)
+	toggleButton.Position = UDim2.new(1, -150, 0.5, -20)
+	toggleButton.TextColor3 = Color3.new(1, 1, 1)
+	toggleButton.Font = Enum.Font.GothamBold
+	toggleButton.TextSize = 14
+	toggleButton.Parent = screenGui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = toggleButton
+
+	toggleButton.Activated:Connect(onToggle)
+
+	updateButton()
+
+	copyButton = Instance.new("TextButton")
+	copyButton.Size = UDim2.fromOffset(130, 30)
+	copyButton.Position = UDim2.new(1, -150, 0.5, 26)
+	copyButton.Text = "Copy Log"
+	copyButton.TextColor3 = Color3.new(1, 1, 1)
+	copyButton.BackgroundColor3 = Color3.fromRGB(60, 90, 170)
+	copyButton.Font = Enum.Font.GothamBold
+	copyButton.TextSize = 12
+	copyButton.Parent = screenGui
+
+	local copyCorner = Instance.new("UICorner")
+	copyCorner.CornerRadius = UDim.new(0, 8)
+	copyCorner.Parent = copyButton
+
+	copyButton.Activated:Connect(function()
+		UndergroundHide.copyLog()
+	end)
+end
+
+---Initialize the script.
+function UndergroundHide.init()
+	createInterface()
+
+	if getgenv then
+		getgenv().UndergroundHideLog = eventLog
+	end
+
+	-- Cache the controls now so enabling stays instant.
+	controls = getControls()
+
+	-- Reset the state when the character respawns, never move the new character.
+	table.insert(UndergroundHide.persistent, localPlayer.CharacterAdded:Connect(function()
+		lastDisableReason = "respawn"
+		UndergroundHide.disable(true)
+		finishRelease()
+	end))
+end
+
+---Clean up everything.
+function UndergroundHide.detach()
+	lastDisableReason = "detach"
+	UndergroundHide.disable()
+
+	-- A landing that just started finishes on its own within a couple of seconds and hands everything
+	-- back. Ending it here would turn collisions on while the body is still inside the floor.
+	if not releasePhase then
+		finishRelease()
+	end
+
+	for _, connection in ipairs(UndergroundHide.persistent) do
+		connection:Disconnect()
+	end
+
+	table.clear(UndergroundHide.persistent)
+
+	if screenGui then
+		screenGui:Destroy()
+		screenGui = nil
+	end
+end
+
+---This is called when initialization errors.
+---@param error string
+local function onInitializeError(error)
+	warn("Failed to initialize.")
+	warn(error)
+	warn(debug.traceback())
+	UndergroundHide.detach()
+end
+
+-- Detach the previous instance before running a new one.
+if shared.UndergroundHide then
+	shared.UndergroundHide.detach()
+end
+
+shared.UndergroundHide = UndergroundHide
+
+-- Safely initialize the script and handle errors.
+return xpcall(UndergroundHide.init, onInitializeError)
